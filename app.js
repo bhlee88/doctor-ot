@@ -4,10 +4,11 @@ import {getFirestore,doc,getDoc,collection,query,where,onSnapshot,addDoc,updateD
 const config={apiKey:'AIzaSyA_JUXsn8_hERRKyRfMV84SExDZgeG4vKw',authDomain:'doctor-ot.firebaseapp.com',projectId:'doctor-ot',storageBucket:'doctor-ot.firebasestorage.app',messagingSenderId:'414133401860',appId:'1:414133401860:web:83abb7f744a19f39acf851',measurementId:'G-PKJ41FXLMR'};
 const firebase=initializeApp(config),auth=getAuth(firebase),db=getFirestore(firebase);const $=id=>document.getElementById(id);let user=null,records=[],unsub=null,editing=null;let scheduleUnsub=null,membersUnsub=null,staff=[],scheduleDocs={},isAdmin=false,canManageOT=false,selectedDay="";let allMembers=[], activeMembers=[], selfUnsub=null, authEpoch=0;const otManagerUid='M9ZpMvjcSXPhKhqQ8RA2Xhp9dOO2';const hospital='main';
 let canCommunicate=false,leaderConfig=null,leaderLoaded=false,leaderUnsub=null,privateUnsub=null,anonymousUnsub=null,privateRows=[],anonymousRows=[],commEpoch=0,privateEpoch=0,currentTab='schedule';
+let noticeEpoch=0,noticeUnsub=null,noticeRows=[],noticeEditing=null,noticeReady=false,noticeSaving=false;
 const localDate=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`};$('date').value=localDate();$('month').value=localDate().slice(0,7);$('scheduleMonth').value=localDate().slice(0,7);selectedDay=localDate();
 const fmt=n=>`${Math.floor(n/60)}시간 ${n%60}분`;const error=e=>{$('error').textContent=e?.message||String(e||'')};const escapeHTML=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 $('loginForm').onsubmit=async e=>{e.preventDefault();error('');try{await signInWithEmailAndPassword(auth,$('email').value,$('password').value)}catch(ex){error(ex)}};
-$('logout').onclick=()=>signOut(auth);$('showJoin').onclick=()=>{$('login').classList.add('hidden');$('join').classList.remove('hidden');error('')};$('month').onchange=render;$('scheduleMonth').onchange=()=>{selectedDay=$('scheduleMonth').value+'-01';renderSchedule()};$('otTab').onclick=()=>switchTab('ot');$('scheduleTab').onclick=()=>switchTab('schedule');$('membersTab').onclick=()=>switchTab('members');$('communicationTab').onclick=()=>switchTab('communication');
+$('logout').onclick=()=>signOut(auth);$('showJoin').onclick=()=>{$('login').classList.add('hidden');$('join').classList.remove('hidden');error('')};$('month').onchange=render;$('scheduleMonth').onchange=()=>{selectedDay=$('scheduleMonth').value+'-01';renderSchedule()};$('otTab').onclick=()=>switchTab('ot');$('scheduleTab').onclick=()=>switchTab('schedule');$('membersTab').onclick=()=>switchTab('members');$('communicationTab').onclick=()=>switchTab('communication');$('noticesTab').onclick=()=>switchTab('notices');$('openNotices').onclick=()=>switchTab('notices');
 function render(){const m=$('month').value,rows=records.filter(r=>r.date?.startsWith(m)).sort((a,b)=>b.date.localeCompare(a.date));const sums={};for(const r of rows)sums[r.name]=(sums[r.name]||0)+r.minutes;$('total').textContent=`전체 ${fmt(rows.reduce((s,r)=>s+r.minutes,0))}`;$('ranking').replaceChildren();Object.entries(sums).sort((a,b)=>b[1]-a[1]).forEach(([name,minutes],i)=>{const p=document.createElement('p');p.textContent=`${i+1}위 · ${name}: ${fmt(minutes)}`;$('ranking').append(p)});$('entries').replaceChildren();for(const r of rows){const div=document.createElement('div');div.className='entry';const line=document.createElement('div');line.textContent=`${r.date} · ${r.name} · ${r.minutes}분`;div.append(line);if(r.uid===user.uid||canManageOT){const edit=document.createElement('button');edit.textContent='수정';edit.className='secondary';edit.onclick=()=>{$('date').value=r.date;$('minutes').value=r.minutes;editing=r.id;renderOTTarget(r.uid);$('formTitle').textContent='OT 기록 수정';$('cancel').classList.remove('hidden');window.scrollTo({top:0,behavior:'smooth'})};const del=document.createElement('button');del.textContent='삭제';del.className='secondary';del.style.marginLeft='8px';del.onclick=async()=>{if(confirm('이 기록을 삭제할까요?'))try{await deleteDoc(doc(db,'hospitals',hospital,'overtime',r.id))}catch(ex){error(ex)}};div.append(edit,del)}$('entries').append(div)}if(!rows.length)$('entries').textContent='이번 달 기록이 없습니다.'}
 function renderOTTarget(target){const wrap=$('otTargetWrap'),sel=$('otTarget');wrap.classList.toggle('hidden',!canManageOT);sel.replaceChildren();if(!canManageOT)return;const list=activeMembers.length?[...activeMembers]:[{uid:user.uid,name:user.name}];if(editing&&target&&!list.some(d=>d.uid===target)){const old=records.find(r=>r.id===editing);if(old)list.push({uid:old.uid,name:old.name+' (기존 기록)'})}for(const d of list){const opt=document.createElement('option');opt.value=d.uid;opt.textContent=d.name;sel.append(opt)}sel.value=target||user.uid;if(sel.selectedIndex<0)sel.value=user.uid;sel.disabled=!!editing}
 $('cancel').onclick=()=>{editing=null;$('otForm').reset();$('date').value=localDate();$('formTitle').textContent='OT 기록 추가';$('cancel').classList.add('hidden');renderOTTarget(user?.uid)};
@@ -18,12 +19,12 @@ $('copyInvite').onclick=()=>navigator.clipboard.writeText($('inviteCode').textCo
 async function redeem(code,u,name){code=code.trim().toUpperCase();if(!/^[A-F0-9]{32}$/.test(code))throw Error('초대 코드 형식이 올바르지 않습니다.');const invitation=doc(db,'hospitals',hospital,'invites',code);const membership=doc(db,'hospitals',hospital,'members',u.uid);const existing=await getDoc(membership);if(existing.exists())throw Error('이미 등록된 계정입니다. 승인 해제된 경우 관리자에게 재승인을 요청하세요.');const inv=await getDoc(invitation);if(!inv.exists()||inv.data().usedBy!==null||inv.data().name!==name.trim())throw Error('초대 코드 또는 회원 이름을 확인해 주세요.');const memberType=inv.data().memberType==='staff'?'staff':'doctor';const batch=writeBatch(db);batch.update(invitation,{usedBy:u.uid});batch.set(membership,{name:name.trim(),role:'doctor',memberType,active:true,inviteCode:code});await batch.commit();await loadUser(u)}
 $('joinForm').onsubmit=async e=>{e.preventDefault();error('');const button=$('joinButton');button.disabled=true;try{const u=await createUserWithEmailAndPassword(auth,$('joinEmail').value.trim(),$('joinPassword').value);await redeem($('joinCode').value,u.user,$('joinName').value)}catch(ex){error(ex)}finally{button.disabled=false}};
 $('redeemForm').onsubmit=async e=>{e.preventDefault();error('');try{await redeem($('redeemCode').value,auth.currentUser,$('redeemName').value)}catch(ex){error(ex)}};
-function stopData(){stopCommunication();canCommunicate=false;for(const stop of [unsub,scheduleUnsub,membersUnsub])if(stop)stop();unsub=scheduleUnsub=membersUnsub=null;records=[];staff=[];allMembers=[];activeMembers=[];scheduleDocs={};user=null;isAdmin=false;canManageOT=false;editing=null;$('app').classList.add('hidden');$('membersTab').classList.add('hidden');$('adminPanel').classList.add('hidden');$('entries').replaceChildren();$('ranking').replaceChildren();$('scheduleCalendar').replaceChildren();$('scheduleEditor').replaceChildren();$('leaveSummary').replaceChildren();$('memberList').replaceChildren();}
+function stopData(){stopNotices();stopCommunication();canCommunicate=false;for(const stop of [unsub,scheduleUnsub,membersUnsub])if(stop)stop();unsub=scheduleUnsub=membersUnsub=null;records=[];staff=[];allMembers=[];activeMembers=[];scheduleDocs={};user=null;isAdmin=false;canManageOT=false;editing=null;$('app').classList.add('hidden');$('membersTab').classList.add('hidden');$('adminPanel').classList.add('hidden');$('entries').replaceChildren();$('ranking').replaceChildren();$('scheduleCalendar').replaceChildren();$('scheduleEditor').replaceChildren();$('leaveSummary').replaceChildren();$('memberList').replaceChildren();}
 function memberTypeOf(m){return m.memberType==='staff'||(m.memberType!=='doctor'&&m.role==='staff')?'staff':'doctor'}
 function showBlocked(message,allowRedeem=false){stopData();$('status').textContent=message;$('redeem').classList.toggle('hidden',!allowRedeem)}
 function startData(u,m){
  stopData();user={uid:u.uid,name:m.name||u.email};isAdmin=m.role==='admin';canManageOT=isAdmin||u.uid===otManagerUid;canCommunicate=memberTypeOf(m)==='doctor';
- $('redeem').classList.add('hidden');$('status').textContent=user.name+'님, 환영합니다.';$('app').classList.remove('hidden');$('adminPanel').classList.toggle('hidden',!isAdmin);$('membersTab').classList.toggle('hidden',!isAdmin);$('communicationTab').classList.toggle('hidden',!canCommunicate);switchTab('schedule');renderOTTarget(u.uid);startCommunication();
+ $('redeem').classList.add('hidden');$('status').textContent=user.name+'님, 환영합니다.';$('app').classList.remove('hidden');$('adminPanel').classList.toggle('hidden',!isAdmin);$('membersTab').classList.toggle('hidden',!isAdmin);$('communicationTab').classList.toggle('hidden',!canCommunicate);switchTab('schedule');renderOTTarget(u.uid);startCommunication();startNotices();
  const epoch=authEpoch;const live=()=>epoch===authEpoch&&user?.uid===u.uid;
  unsub=onSnapshot(query(collection(db,'hospitals',hospital,'overtime')),snap=>{if(!live())return;records=snap.docs.map(d=>({id:d.id,...d.data()}));render()},ex=>{if(live())error(ex)});
  membersUnsub=onSnapshot(collection(db,'hospitals',hospital,'members'),snap=>{if(!live())return;allMembers=snap.docs.map(d=>({uid:d.id,...d.data(),name:d.data().name||'이름 없음'})).sort((a,b)=>a.name.localeCompare(b.name,'ko'));activeMembers=allMembers.filter(d=>d.active===true);staff=activeMembers.filter(d=>memberTypeOf(d)==='doctor');renderOTTarget(editing?records.find(r=>r.id===editing)?.uid:user?.uid);renderSchedule();renderMembers();renderCommSettings();renderPrivateRecipient()},ex=>{if(live())$('scheduleMessage').textContent='회원 명단 조회 실패: '+ex.message});
@@ -59,7 +60,7 @@ if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catc
 // v3 schedule. One document per calendar date, with per-doctor status and one duty UID.
 const palette=['#2563eb','#0d9488','#d97706','#9333ea','#db2777','#438a35','#64748b','#a16207','#0891b2','#be123c'];
 function colorFor(uid){const idx=staff.findIndex(s=>s.uid===uid);return palette[(idx<0?0:idx)%palette.length]}
-function switchTab(tab){if((tab==='members'&&!isAdmin)||(tab==='communication'&&!canCommunicate))tab='schedule';currentTab=tab;for(const [name,view,button] of [['ot','otView','otTab'],['schedule','scheduleView','scheduleTab'],['communication','communicationView','communicationTab'],['members','membersView','membersTab']]){$(view).classList.toggle('hidden',tab!==name);$(button).classList.toggle('active',tab===name)}if(tab==='schedule')renderSchedule();if(tab==='members')renderMembers()}
+function switchTab(tab){if((tab==='members'&&!isAdmin)||(tab==='communication'&&!canCommunicate))tab='schedule';currentTab=tab;for(const [name,view,button] of [['ot','otView','otTab'],['schedule','scheduleView','scheduleTab'],['communication','communicationView','communicationTab'],['notices','noticesView','noticesTab'],['members','membersView','membersTab']]){$(view).classList.toggle('hidden',tab!==name);$(button).classList.toggle('active',tab===name)}if(tab==='schedule')renderSchedule();if(tab==='members')renderMembers();if(tab==='notices')renderNotices()}
 function scheduleFor(date){return scheduleDocs[date]||{statuses:{},dutyUid:null}}
 function renderSchedule(){if(!$('scheduleCalendar'))return;renderLeaveSummary();const month=$('scheduleMonth').value;if(!/^\d{4}-\d{2}$/.test(month))return;const [y,m]=month.split('-').map(Number);const first=new Date(y,m-1,1).getDay(),last=new Date(y,m,0).getDate();const cal=$('scheduleCalendar');cal.replaceChildren();for(const label of ['일','월','화','수','목','금','토']){const el=document.createElement('div');el.className='weekday';el.textContent=label;cal.append(el)}for(let i=0;i<first;i++){const el=document.createElement('div');el.className='day empty';cal.append(el)}for(let d=1;d<=last;d++){const date=month+'-'+String(d).padStart(2,'0'),info=scheduleFor(date);const el=document.createElement('button');el.type='button';el.className='day'+(date===selectedDay?' selected':'');el.setAttribute('aria-label',date+' 스케줄 보기');const number=document.createElement('span');number.className='day-number';number.textContent=String(d);el.append(number);for(const doctor of staff){if(info.statuses?.[doctor.uid]!=='work')continue;const pill=document.createElement('span');pill.className='doctor-pill';pill.style.background=colorFor(doctor.uid);pill.textContent=doctor.name+(info.dutyUid===doctor.uid?' ★':'');pill.title=pill.textContent;el.append(pill)}el.onclick=()=>{selectedDay=date;renderSchedule()};cal.append(el)}renderDayEditor()}
 function renderDayEditor(){const editor=$('scheduleEditor');editor.replaceChildren();$('scheduleDayTitle').textContent=selectedDay+' 근무 현황';if(!staff.length){editor.textContent='표시할 활성 원장이 없습니다. 관리자 회원관리에서 유형을 확인하세요.';return}const editingDate=selectedDay;const info=scheduleFor(editingDate);const grid=document.createElement('div');grid.className='schedule-grid';const statusSelects={};for(const doctor of staff){const line=document.createElement('div');line.className='doctor-line';const label=document.createElement('label');const dot=document.createElement('span');dot.className='doctor-dot';dot.style.background=colorFor(doctor.uid);label.append(dot,document.createTextNode(doctor.name));line.append(label);if(isAdmin){const select=document.createElement('select');for(const [value,text] of [['','미지정'],['work','근무'],['off','휴무'],['leave','연차']]){const option=document.createElement('option');option.value=value;option.textContent=text;select.append(option)}select.value=info.statuses?.[doctor.uid]||'';statusSelects[doctor.uid]=select;line.append(select)}else{const value=document.createElement('span');value.textContent=({'work':'근무','off':'휴무','leave':'연차'})[info.statuses?.[doctor.uid]]||'미지정';if(info.dutyUid===doctor.uid)value.textContent+=' ★ 당직';line.append(value)}grid.append(line)}editor.append(grid);if(!isAdmin)return;const dutyLabel=document.createElement('p');dutyLabel.textContent='★ 당직 원장 (하루 1명)';editor.append(dutyLabel);const dutySelect=document.createElement('select');dutySelect.className='duty-select';const none=document.createElement('option');none.value='';none.textContent='당직 미지정';dutySelect.append(none);for(const doctor of staff){const option=document.createElement('option');option.value=doctor.uid;option.textContent=doctor.name;dutySelect.append(option)}dutySelect.value=staff.some(d=>d.uid===info.dutyUid)?info.dutyUid:'';editor.append(dutySelect);const controls=document.createElement('div');controls.className='schedule-controls';controls.style.marginTop='14px';const save=document.createElement('button');save.textContent='이 날짜 저장';const clear=document.createElement('button');clear.textContent='이 날짜 초기화';clear.className='secondary';controls.append(save,clear);editor.append(controls);save.onclick=async()=>{const visible=Object.keys(statusSelects);const changes=Object.fromEntries(visible.map(uid=>[uid,statusSelects[uid].value]));const statuses=changes;const dutyUid=dutySelect.value||null;if(dutyUid&&statuses[dutyUid]!=='work'){$('scheduleMessage').textContent='당직 원장님은 근무 상태여야 합니다.';return}save.disabled=true;$('scheduleMessage').textContent='저장 중…';try{await saveVisibleSchedule(editingDate,changes,dutyUid);$('scheduleMessage').textContent='저장 완료'}catch(ex){$('scheduleMessage').textContent='저장 실패: '+ex.message}finally{save.disabled=false}};clear.onclick=async()=>{if(!confirm(editingDate+' 표시된 원장들의 근무표를 초기화할까요? 숨겨진 회원의 기존 일정은 유지됩니다.'))return;clear.disabled=true;try{await saveVisibleSchedule(editingDate,Object.fromEntries(Object.keys(statusSelects).map(uid=>[uid,''])),null);$('scheduleMessage').textContent='초기화 완료'}catch(ex){$('scheduleMessage').textContent='초기화 실패: '+ex.message}finally{clear.disabled=false}}}
@@ -101,9 +102,9 @@ function startCommunication(){
   if(!live()||snap.metadata.fromCache||snap.metadata.hasPendingWrites)return;
   const wasLeader=isLeader();const wasLoaded=leaderLoaded;
   leaderLoaded=true;leaderConfig=snap.exists()?snap.data():null;
-  renderCommSettings();renderPrivateRecipient();renderAnonymous();
+  renderCommSettings();renderPrivateRecipient();renderAnonymous();refreshNoticePermission();renderNotices();
   if(canCommunicate&&(!wasLoaded||wasLeader!==isLeader()||!privateUnsub))subscribePrivate();
- },ex=>{if(!live())return;leaderLoaded=false;leaderConfig=null;renderCommSettings();renderPrivateRecipient();renderAnonymous();subscribePrivate();$('privateStatus').textContent='권한 설정 조회 실패: '+ex.message});
+ },ex=>{if(!live())return;leaderLoaded=false;leaderConfig=null;renderCommSettings();renderPrivateRecipient();renderAnonymous();refreshNoticePermission();renderNotices();subscribePrivate();$('privateStatus').textContent='권한 설정 조회 실패: '+ex.message});
  if(canCommunicate)anonymousUnsub=onSnapshot(commCollection('anonymousSuggestions'),snap=>{
   if(!live())return;anonymousRows=snap.docs.map(d=>({id:d.id,...d.data()}));renderAnonymous();
  },ex=>{if(!live())return;anonymousRows=[];renderAnonymous();$('anonymousStatus').textContent='건의함 조회 실패: '+ex.message});
@@ -166,4 +167,82 @@ $('anonymousForm').onsubmit=async e=>{
  e.preventDefault();if(!canCommunicate||!user)return;const epoch=commEpoch;const btn=$('anonymousSend');btn.disabled=true;
  try{await addDoc(commCollection('anonymousSuggestions'),{...postText('anonymous'),createdAt:serverTimestamp()});if(epoch===commEpoch){$('anonymousForm').reset();$('anonymousStatus').textContent='익명 건의사항 등록 완료'}}
  catch(ex){if(epoch===commEpoch)$('anonymousStatus').textContent='등록 실패: '+ex.message}finally{btn.disabled=false}
+};
+
+// v8: all approved members read notices; administrators and designated communication leaders manage them.
+function canManageNotices(){return !!user&&(isAdmin||isLeader())}
+function clearNoticeForm(){
+ noticeEditing=null;
+ $('noticeForm').classList.add('hidden');
+ $('noticeTitle').value='';$('noticeBody').value='';$('noticePinned').checked=false;
+ $('noticeFormHeading').textContent='새 공지사항';$('noticeSave').textContent='등록';
+}
+function stopNotices(){
+ ++noticeEpoch;if(noticeUnsub)noticeUnsub();noticeUnsub=null;
+ noticeRows=[];noticeReady=false;noticeSaving=false;
+ clearNoticeForm();$('noticeSave').disabled=false;$('noticeCancel').disabled=false;
+ $('noticeList').replaceChildren();$('pinnedNoticeList').replaceChildren();$('noticeStatus').textContent='';
+ $('pinnedNotices').classList.add('hidden');$('noticeCompose').classList.add('hidden');
+}
+function refreshNoticePermission(){
+ $('noticeCompose').classList.toggle('hidden',!canManageNotices());
+ if(!canManageNotices())clearNoticeForm();
+}
+function startNotices(){
+ const epoch=noticeEpoch;
+ refreshNoticePermission();renderNotices();
+ noticeUnsub=onSnapshot(commCollection('notices'),{includeMetadataChanges:true},snap=>{
+  if(epoch!==noticeEpoch||!user||snap.metadata.fromCache)return;
+  noticeReady=true;noticeRows=snap.docs.map(d=>({id:d.id,...d.data()}));
+  renderNotices();
+ },ex=>{if(epoch!==noticeEpoch||!user)return;noticeRows=[];noticeReady=false;renderNotices();$('noticeStatus').textContent='공지사항 조회 실패: '+ex.message});
+}
+function sortedNotices(){return [...noticeRows].sort((a,b)=>Number(b.pinned===true)-Number(a.pinned===true)||timestampNumber(b.createdAt)-timestampNumber(a.createdAt)||a.id.localeCompare(b.id))}
+function renderNotices(){
+ const host=$('noticeList'),summary=$('pinnedNoticeList');
+ host.replaceChildren();summary.replaceChildren();
+ if(!user){$('pinnedNotices').classList.add('hidden');return}
+ const rows=sortedNotices(),important=rows.filter(n=>n.pinned===true);
+ $('pinnedNotices').classList.toggle('hidden',important.length===0);
+ for(const n of important.slice(0,3)){
+  const b=document.createElement('button');b.type='button';b.className='notice-summary-item';b.textContent=n.title;b.onclick=()=>switchTab('notices');summary.append(b);
+ }
+ if(!rows.length){const p=document.createElement('p');p.className='muted';p.textContent=noticeReady?'등록된 공지사항이 없습니다.':'공지사항을 불러오는 중입니다.';host.append(p);return}
+ for(const n of rows){
+  const card=document.createElement('article');card.className='notice-card'+(n.pinned?' pinned':'');
+  const meta=document.createElement('div');meta.className='comm-meta';
+  if(n.pinned){const badge=document.createElement('span');badge.className='comm-badge';badge.textContent='중요 공지';meta.append(badge)}
+  const stamp=document.createElement('span');stamp.textContent=n.authorName+' · '+dateLabel(n.createdAt,false)+(timestampNumber(n.updatedAt)>timestampNumber(n.createdAt)?' · 수정됨':'');meta.append(stamp);
+  const title=document.createElement('h3');title.textContent=n.title;const body=document.createElement('p');body.className='comm-body';body.textContent=n.body;card.append(meta,title,body);
+  if(canManageNotices()){
+   const controls=document.createElement('div');controls.className='notice-actions';
+   const edit=document.createElement('button');edit.type='button';edit.className='secondary small-button';edit.textContent='수정';edit.onclick=()=>openNoticeForm(n);
+   const pin=document.createElement('button');pin.type='button';pin.className='secondary small-button';pin.textContent=n.pinned?'고정 해제':'상단 고정';pin.onclick=async()=>{if(!canManageNotices())return;const epoch=noticeEpoch;pin.disabled=true;try{await updateDoc(commRef('notices',n.id),{pinned:!n.pinned,updatedBy:user.uid,updatedAt:serverTimestamp()});if(epoch===noticeEpoch)$('noticeStatus').textContent=n.pinned?'고정 해제 완료':'상단 고정 완료'}catch(ex){if(epoch===noticeEpoch)$('noticeStatus').textContent='변경 실패: '+ex.message}finally{pin.disabled=false}};
+   const del=document.createElement('button');del.type='button';del.className='secondary small-button';del.textContent='삭제';del.onclick=async()=>{if(!canManageNotices()||!confirm('이 공지사항을 삭제할까요?'))return;const epoch=noticeEpoch;del.disabled=true;try{await deleteDoc(commRef('notices',n.id));if(epoch===noticeEpoch){if(noticeEditing===n.id)clearNoticeForm();$('noticeStatus').textContent='공지 삭제 완료'}}catch(ex){if(epoch===noticeEpoch)$('noticeStatus').textContent='삭제 실패: '+ex.message}finally{del.disabled=false}};
+   controls.append(edit,pin,del);card.append(controls);
+  }
+  host.append(card);
+ }
+}
+function openNoticeForm(n=null){
+ if(!canManageNotices()||noticeSaving)return;
+ noticeEditing=n?.id||null;
+ $('noticeTitle').value=n?.title||'';$('noticeBody').value=n?.body||'';$('noticePinned').checked=n?.pinned===true;
+ $('noticeFormHeading').textContent=n?'공지사항 수정':'새 공지사항';$('noticeSave').textContent=n?'수정 저장':'등록';
+ $('noticeStatus').textContent='';$('noticeForm').classList.remove('hidden');
+ if(typeof $('noticeForm').scrollIntoView==='function')$('noticeForm').scrollIntoView({behavior:'smooth',block:'start'});
+}
+$('noticeCompose').onclick=()=>openNoticeForm();
+$('noticeCancel').onclick=()=>{if(!noticeSaving){clearNoticeForm();$('noticeStatus').textContent=''}};
+$('noticeForm').onsubmit=async e=>{
+ e.preventDefault();if(!canManageNotices()||noticeSaving)return;
+ const epoch=noticeEpoch,uid=user.uid,authorName=user.name,id=noticeEditing;
+ noticeSaving=true;$('noticeSave').disabled=true;$('noticeCancel').disabled=true;
+ try{
+  const content={...postText('notice'),pinned:$('noticePinned').checked===true,updatedBy:uid,updatedAt:serverTimestamp()};
+  if(id)await updateDoc(commRef('notices',id),content);
+  else await addDoc(commCollection('notices'),{...content,authorUid:uid,authorName,createdAt:serverTimestamp()});
+  if(epoch===noticeEpoch){clearNoticeForm();$('noticeStatus').textContent=id?'공지 수정 완료':'공지 등록 완료'}
+ }catch(ex){if(epoch===noticeEpoch)$('noticeStatus').textContent='공지 저장 실패: '+ex.message}
+ finally{if(epoch===noticeEpoch){noticeSaving=false;$('noticeSave').disabled=false;$('noticeCancel').disabled=false}}
 };
