@@ -4,6 +4,7 @@ import {getFirestore,doc,getDoc,collection,query,where,onSnapshot,addDoc,updateD
 const config={apiKey:'AIzaSyA_JUXsn8_hERRKyRfMV84SExDZgeG4vKw',authDomain:'doctor-ot.firebaseapp.com',projectId:'doctor-ot',storageBucket:'doctor-ot.firebasestorage.app',messagingSenderId:'414133401860',appId:'1:414133401860:web:83abb7f744a19f39acf851',measurementId:'G-PKJ41FXLMR'};
 const firebase=initializeApp(config),auth=getAuth(firebase),db=getFirestore(firebase);const $=id=>document.getElementById(id);let user=null,records=[],unsub=null,editing=null;let scheduleUnsub=null,membersUnsub=null,staff=[],scheduleDocs={},isAdmin=false,canManageOT=false,selectedDay="";let allMembers=[], activeMembers=[], selfUnsub=null, authEpoch=0;const otManagerUid='M9ZpMvjcSXPhKhqQ8RA2Xhp9dOO2';const hospital='main';
 let canCommunicate=false,leaderConfig=null,leaderLoaded=false,leaderUnsub=null,privateUnsub=null,anonymousUnsub=null,privateRows=[],anonymousRows=[],commEpoch=0,privateEpoch=0,currentTab='schedule';
+let privateReady=false,privateMigrating=false;
 let noticeEpoch=0,noticeUnsub=null,noticeRows=[],noticeEditing=null,noticeReady=false,noticeSaving=false;
 const localDate=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`};$('date').value=localDate();$('month').value=localDate().slice(0,7);$('scheduleMonth').value=localDate().slice(0,7);selectedDay=localDate();
 const fmt=n=>`${Math.floor(n/60)}시간 ${n%60}분`;const error=e=>{$('error').textContent=e?.message||String(e||'')};const escapeHTML=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -91,10 +92,10 @@ $('privateTab').onclick=()=>commTab('private');$('anonymousTab').onclick=()=>com
 function stopCommunication(){
  ++commEpoch;++privateEpoch;
  for(const stop of [leaderUnsub,privateUnsub,anonymousUnsub])if(stop)stop();
- leaderUnsub=privateUnsub=anonymousUnsub=null;leaderLoaded=false;leaderConfig=null;privateRows=[];anonymousRows=[];
+ leaderUnsub=privateUnsub=anonymousUnsub=null;leaderLoaded=false;leaderConfig=null;privateRows=[];anonymousRows=[];privateReady=false;privateMigrating=false;
  for(const id of ['privateList','anonymousList','privateStatus','anonymousStatus','leaderStatus','privateSetupNote'])$(id).replaceChildren();
- for(const id of ['privateForm','leaderSetupForm','communicationTab'])$(id).classList.add('hidden');
- $('privateForm').reset();$('anonymousForm').reset();$('leaderSetupForm').reset();commTab('private');
+ for(const id of ['privateForm','leaderSetupForm','communicationTab','privateMigrate'])$(id).classList.add('hidden');
+ $('privateMigrate').disabled=false;$('privateForm').reset();$('anonymousForm').reset();$('leaderSetupForm').reset();commTab('private');
 }
 function startCommunication(){
  const epoch=commEpoch;const live=()=>epoch===commEpoch&&!!user;
@@ -110,11 +111,11 @@ function startCommunication(){
  },ex=>{if(!live())return;anonymousRows=[];renderAnonymous();$('anonymousStatus').textContent='건의함 조회 실패: '+ex.message});
 }
 function subscribePrivate(){
- if(privateUnsub)privateUnsub();privateUnsub=null;const generation=++privateEpoch;privateRows=[];renderPrivate();
+ if(privateUnsub)privateUnsub();privateUnsub=null;const generation=++privateEpoch;privateRows=[];privateReady=false;renderPrivate();
  if(!canCommunicate||!leaderLoaded||!leaderConfig||!user)return;
- const source=isLeader()?commCollection('privateMessages'):query(commCollection('privateMessages'),where('recipientUid','==',user.uid));
+ const source=isLeader()?commCollection('privateMessages'):query(commCollection('privateDeliveries'),where('recipientUid','==',user.uid));
  const live=()=>generation===privateEpoch&&!!user&&canCommunicate;
- privateUnsub=onSnapshot(source,{includeMetadataChanges:true},snap=>{if(!live()||snap.metadata.fromCache)return;privateRows=snap.docs.map(d=>({id:d.id,...d.data()}));renderPrivate()},ex=>{if(!live())return;privateRows=[];renderPrivate();$('privateStatus').textContent='전달사항 조회 실패: '+ex.message});
+ privateUnsub=onSnapshot(source,{includeMetadataChanges:true},snap=>{if(!live()||snap.metadata.fromCache)return;privateReady=true;privateRows=snap.docs.map(d=>({id:d.id,...d.data()}));renderPrivate()},ex=>{if(!live())return;privateReady=false;privateRows=[];renderPrivate();$('privateStatus').textContent='전달사항 조회 실패: '+ex.message});
 }
 function fillSelect(id,options,placeholder){
  const sel=$(id),prev=sel.value;sel.replaceChildren();const blank=document.createElement('option');blank.value='';blank.textContent=placeholder;sel.append(blank);
@@ -137,7 +138,7 @@ $('leaderSetupForm').onsubmit=async e=>{
 };
 function renderPrivateRecipient(){
  $('privateForm').classList.toggle('hidden',!isLeader());
- $('privateSetupNote').textContent=!leaderLoaded?'개별 전달 권한을 확인 중입니다.':!leaderConfig?'관리자가 최초 권한 설정을 마치면 개별 전달이 활성화됩니다.':isLeader()?'수신 원장님 한 명을 선택해 전달할 수 있습니다.':'나에게 전달된 내용만 표시됩니다.';
+ $('privateSetupNote').textContent=!leaderLoaded?'개별 전달 권한을 확인 중입니다.':!leaderConfig?'관리자가 최초 권한 설정을 마치면 개별 전달이 활성화됩니다.':isLeader()?'수신 원장님에게는 발신자 대신 ‘관리자 전달사항’으로 표시됩니다.':'나에게 전달된 내용만 표시됩니다.';
  if(isLeader())fillSelect('privateRecipient',staff.filter(m=>![leaderConfig.kimUid,leaderConfig.leeUid].includes(m.uid)),'수신 원장 선택');
 }
 function dateLabel(value,precise){const d=value?.toDate?value.toDate():new Date(value||Date.now());return new Intl.DateTimeFormat('ko-KR',{year:'numeric',month:'2-digit',day:'2-digit',...(precise?{hour:'2-digit',minute:'2-digit'}:{})}).format(d)}
@@ -147,19 +148,19 @@ function renderCommCards(id,rows,anonymous){
  if(!rows.length){const empty=document.createElement('p');empty.className='muted';empty.textContent=anonymous?'등록된 건의사항이 없습니다.':'표시할 개별 전달사항이 없습니다.';host.append(empty);return}
  for(const item of [...rows].sort((a,b)=>timestampNumber(b.createdAt)-timestampNumber(a.createdAt))){
   const card=document.createElement('article');card.className='comm-card';const meta=document.createElement('div');meta.className='comm-meta';
-  const badge=document.createElement('span');badge.className='comm-badge';badge.textContent=anonymous?'익명':item.senderName+' → '+item.recipientName;meta.append(badge,document.createTextNode(dateLabel(item.createdAt,!anonymous)));
+  const badge=document.createElement('span');badge.className='comm-badge';badge.textContent=anonymous?'익명':(isLeader()?item.senderName+' → '+item.recipientName:'관리자 전달사항');meta.append(badge,document.createTextNode(dateLabel(item.createdAt,!anonymous)));
   const title=document.createElement('h3');title.textContent=item.title;const body=document.createElement('p');body.className='comm-body';body.textContent=item.body;card.append(meta,title,body);
-  if(isLeader()){const del=document.createElement('button');del.type='button';del.className='secondary small-button';del.textContent='삭제';del.onclick=async()=>{if(!confirm('이 '+(anonymous?'건의사항':'개별 전달사항')+'을 삭제할까요?'))return;try{await deleteDoc(commRef(anonymous?'anonymousSuggestions':'privateMessages',item.id))}catch(ex){$(anonymous?'anonymousStatus':'privateStatus').textContent='삭제 실패: '+ex.message}};card.append(del)}
+  if(isLeader()){const del=document.createElement('button');del.type='button';del.className='secondary small-button';del.textContent='삭제';del.onclick=async()=>{if(!confirm('이 '+(anonymous?'건의사항':'개별 전달사항')+'을 삭제할까요?'))return;try{if(anonymous)await deleteDoc(commRef('anonymousSuggestions',item.id));else await deletePrivateMessage(item.id)}catch(ex){$(anonymous?'anonymousStatus':'privateStatus').textContent='삭제 실패: '+ex.message}};card.append(del)}
   host.append(card);
  }
 }
-function renderPrivate(){renderCommCards('privateList',privateRows,false)}
+function renderPrivate(){renderCommCards('privateList',privateRows,false);$('privateMigrate').classList.toggle('hidden',!isLeader()||!privateReady||!privateRows.length)}
 function renderAnonymous(){renderCommCards('anonymousList',anonymousRows,true)}
 function postText(prefix){const title=$(prefix+'Title').value.trim(),body=$(prefix+'Body').value.trim();if(!title||!body||title.length>100||body.length>4000)throw Error('제목과 내용을 입력해 주세요.');return {title,body}}
 $('privateForm').onsubmit=async e=>{
  e.preventDefault();if(!isLeader())return;const epoch=commEpoch;const btn=$('privateSend');btn.disabled=true;
  try{const target=staff.find(m=>m.uid===$('privateRecipient').value);if(!target||[leaderConfig.kimUid,leaderConfig.leeUid].includes(target.uid))throw Error('받는 원장님을 선택해 주세요.');
- await addDoc(commCollection('privateMessages'),{...postText('private'),senderUid:user.uid,senderName:user.name,recipientUid:target.uid,recipientName:target.name,createdAt:serverTimestamp()});
+ await sendPrivateMessage({...postText('private'),senderUid:user.uid,senderName:user.name,recipientUid:target.uid,recipientName:target.name,createdAt:serverTimestamp()});
  if(epoch===commEpoch){$('privateForm').reset();$('privateStatus').textContent='개별 전달 완료'}
  }catch(ex){if(epoch===commEpoch)$('privateStatus').textContent='전달 실패: '+ex.message}finally{btn.disabled=false}
 };
@@ -245,4 +246,41 @@ $('noticeForm').onsubmit=async e=>{
   if(epoch===noticeEpoch){clearNoticeForm();$('noticeStatus').textContent=id?'공지 수정 완료':'공지 등록 완료'}
  }catch(ex){if(epoch===noticeEpoch)$('noticeStatus').textContent='공지 저장 실패: '+ex.message}
  finally{if(epoch===noticeEpoch){noticeSaving=false;$('noticeSave').disabled=false;$('noticeCancel').disabled=false}}
+};
+
+// v10: separate confidential author record from recipient-facing content.
+function deliveryCopy(original){
+ return {title:original.title,body:original.body,recipientUid:original.recipientUid,recipientName:original.recipientName,createdAt:original.createdAt};
+}
+async function sendPrivateMessage(original){
+ if(!isLeader())throw Error('개별 전달은 지정된 원장만 가능합니다.');
+ const ref=doc(commCollection('privateMessages')),batch=writeBatch(db);
+ batch.set(ref,original);batch.set(commRef('privateDeliveries',ref.id),deliveryCopy(original));await batch.commit();
+}
+async function deletePrivateMessage(id){
+ if(!isLeader())throw Error('삭제 권한이 없습니다.');
+ const batch=writeBatch(db);
+ batch.delete(commRef('privateMessages',id));batch.delete(commRef('privateDeliveries',id));await batch.commit();
+}
+async function migratePrivateMessage(id){
+ if(!isLeader())throw Error('전환 권한이 없습니다.');
+ const source=commRef('privateMessages',id),target=commRef('privateDeliveries',id);
+ return runTransaction(db,async tx=>{
+  const original=await tx.get(source),delivery=await tx.get(target);
+  if(!original.exists()||delivery.exists())return false;
+  tx.set(target,deliveryCopy(original.data()));return true;
+ });
+}
+$('privateMigrate').onclick=async()=>{
+ if(!isLeader()||!privateReady||privateMigrating)return;
+ if(!confirm('기존 전달사항의 원본 발신 기록은 보존하고, 수신 원장용 익명 복사본을 생성합니다. 이미 변환된 글은 건너뜁니다. 계속할까요?'))return;
+ const epoch=commEpoch,rows=[...privateRows];let converted=0,failed=0;
+ privateMigrating=true;$('privateMigrate').disabled=true;
+ try{
+  for(const row of rows){
+   if(epoch!==commEpoch||!isLeader())break;
+   try{if(await migratePrivateMessage(row.id))converted++}catch(ex){failed++}
+  }
+  if(epoch===commEpoch)$('privateStatus').textContent=failed?'익명 전환 '+converted+'건 완료, '+failed+'건 실패. 다시 시도해 주세요.':'기존 전달 익명 전환 완료 ('+converted+'건 신규, 나머지는 이미 전환됨 또는 삭제됨).';
+ }finally{if(epoch===commEpoch){privateMigrating=false;$('privateMigrate').disabled=false}}
 };
