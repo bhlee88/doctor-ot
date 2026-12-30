@@ -54,12 +54,88 @@ $('copyInvite').onclick=()=>navigator.clipboard.writeText($('inviteCode').textCo
 async function redeem(code,u,name){code=code.trim().toUpperCase();if(!/^[A-F0-9]{32}$/.test(code))throw Error('초대 코드 형식이 올바르지 않습니다.');const invitation=doc(db,'hospitals',hospital,'invites',code);const membership=doc(db,'hospitals',hospital,'members',u.uid);const existing=await getDoc(membership);if(existing.exists())throw Error('이미 등록된 계정입니다. 승인 해제된 경우 관리자에게 재승인을 요청하세요.');const inv=await getDoc(invitation);if(!inv.exists()||inv.data().usedBy!==null||inv.data().name!==name.trim())throw Error('초대 코드 또는 회원 이름을 확인해 주세요.');const memberType=inv.data().memberType==='staff'?'staff':'doctor';const batch=writeBatch(db);batch.update(invitation,{usedBy:u.uid});batch.set(membership,{name:name.trim(),role:'doctor',memberType,active:true,inviteCode:code});await batch.commit();await loadUser(u)}
 $('joinForm').onsubmit=async e=>{e.preventDefault();error('');const button=$('joinButton');button.disabled=true;try{const u=await createUserWithEmailAndPassword(auth,$('joinEmail').value.trim(),$('joinPassword').value);await redeem($('joinCode').value,u.user,$('joinName').value)}catch(ex){error(ex)}finally{button.disabled=false}};
 $('redeemForm').onsubmit=async e=>{e.preventDefault();error('');try{await redeem($('redeemCode').value,auth.currentUser,$('redeemName').value)}catch(ex){error(ex)}};
-function stopData(){otResetView();stopLeaveContracts();stopNotices();stopCommunication();canCommunicate=false;for(const stop of [unsub,scheduleUnsub,membersUnsub])if(stop)stop();unsub=scheduleUnsub=membersUnsub=null;records=[];staff=[];allMembers=[];activeMembers=[];scheduleDocs={};user=null;isAdmin=false;canManageOT=false;editing=null;$('app').classList.add('hidden');$('membersTab').classList.add('hidden');$('adminPanel').classList.add('hidden');$('entries').replaceChildren();$('ranking').replaceChildren();$('scheduleCalendar').replaceChildren();$('scheduleEditor').replaceChildren();$('leaveSummary').replaceChildren();$('memberList').replaceChildren();}
+// v13: date-only requests. Access is constrained on the server as well as in this UI.
+let requestRows=[],requestUnsub=null,requestMode='',requestReady=false,requestError='',requestGeneration=0,requestSession=0;
+let requestBusy=new Set();
+const requestKinds=['leave','change'];
+const requestLabels={pending:'승인 대기',approved:'승인',rejected:'반려',cancelled:'취소'};
+function canReviewRequests(){return !!user&&(isAdmin||isLeader())}
+function eligibleForRequest(kind){return !!user&&canCommunicate&&(kind==='change'||(leaveContractReady&&validMonthDay(leaveContracts[user.uid])))}
+function realRequestDate(date){if(!/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$/.test(date))return false;const [y,m,d]=date.split('-').map(Number);return y>=1000&&d<=new Date(y,m,0).getDate()}
+function requestCanSubmit(kind,date){if(!eligibleForRequest(kind))return '신청 권한이 없습니다.';if(!requestReady||requestError)return '신청 내역을 먼저 불러와 주세요.';if(!realRequestDate(date))return '날짜를 정확히 선택해 주세요.';if(kind==='change'&&(!leaveScheduleReady||scheduleDocs[date]?.statuses?.[user.uid]!=='work'))return '근무스케줄에 본인이 근무로 등록된 날짜를 선택해 주세요.';if(requestRows.some(r=>r.uid===user.uid&&r.kind===kind&&r.date===date&&['pending','approved'].includes(r.status)))return '해당 날짜에 이미 신청 또는 승인된 요청이 있습니다.';return ''}
+function stopRequests(){
+ ++requestSession;++requestGeneration;if(requestUnsub)requestUnsub();requestUnsub=null;requestMode='';requestRows=[];requestReady=false;requestError='';requestBusy=new Set();
+ for(const kind of requestKinds){$(kind+'RequestPanel').classList.add('hidden');$(kind+'RequestForm').classList.add('hidden');$(kind+'RequestForm').reset();$(kind+'RequestList').replaceChildren();$(kind+'RequestStatus').textContent='';$(kind+'RequestCount').classList.add('hidden');$(kind+'RequestFilter').value='all'}
+}
+function refreshRequests(){
+ if(!user)return;const mode=canReviewRequests()?'review':canCommunicate?'own':'';
+ if(mode===requestMode&&requestUnsub){renderRequests();return}
+ ++requestGeneration;if(requestUnsub)requestUnsub();requestUnsub=null;requestMode=mode;requestRows=[];requestReady=false;requestError='';renderRequests();if(!mode)return;
+ const generation=requestGeneration,uid=user.uid,live=()=>requestGeneration===generation&&user?.uid===uid;
+ const ref=collection(db,'hospitals',hospital,'scheduleRequests');const q=mode==='review'?ref:query(ref,where('uid','==',uid));
+ requestUnsub=onSnapshot(q,{includeMetadataChanges:true},snap=>{
+  if(!live()||snap.metadata.fromCache)return;
+  requestRows=snap.docs.map(d=>({id:d.id,...d.data()}));requestReady=true;requestError='';renderRequests();
+ },ex=>{if(!live())return;requestRows=[];requestReady=false;requestError=ex.message;renderRequests()});
+}
+function renderRequests(){
+ const manager=canReviewRequests();
+ for(const kind of requestKinds){
+  const panel=$(kind+'RequestPanel'),form=$(kind+'RequestForm'),host=$(kind+'RequestList'),count=$(kind+'RequestCount');
+  const show=!!user&&(canCommunicate||manager);panel.classList.toggle('hidden',!show);if(!show){host.replaceChildren();continue}
+  const allowed=eligibleForRequest(kind);form.classList.toggle('hidden',!allowed);
+  $(kind+'RequestName').value=user.name;$(kind+'RequestSend').disabled=!requestReady||!!requestError||requestBusy.has(kind);
+  let hint=kind==='leave'?'승인 후 관리자가 근무스케줄에 연차를 반영합니다.':'현재 근무로 등록된 날짜를 선택해 주세요. 승인 후 관리자가 스케줄을 조정합니다.';
+  if(kind==='leave'&&!allowed&&canCommunicate)hint=leaveContractReady?'연차 신청 대상이 아닙니다.':leaveContractError?'연차 설정을 확인할 수 없습니다.':'연차 집계 설정을 확인하는 중입니다.';
+  $(kind+'RequestHint').textContent=hint;
+  $(kind+'RequestListTitle').textContent=manager?(kind==='leave'?'연차 신청 관리':'변경 요청 관리'):'내 신청 내역';
+  const rows=requestRows.filter(r=>r.kind===kind&&(manager||r.uid===user.uid));
+  const pending=rows.filter(r=>r.status==='pending').length;count.textContent='승인 대기 '+pending+'건';count.classList.toggle('hidden',!requestReady||!pending);
+  const filter=$(kind+'RequestFilter').value;const sorted=rows.filter(r=>filter==='all'||r.status===filter).sort((a,b)=>Number(b.status==='pending')-Number(a.status==='pending')||String(a.date).localeCompare(String(b.date))||timestampNumber(b.createdAt)-timestampNumber(a.createdAt));
+  host.replaceChildren();
+  if(!requestReady||requestError){host.append(otElement('p','muted',requestError?'신청 내역 조회 실패: '+requestError:'신청 내역을 불러오는 중입니다.'));continue}
+  if(!sorted.length){host.append(otElement('p','muted','표시할 신청 내역이 없습니다.'));continue}
+  for(const r of sorted){
+   const row=otElement('article','request-row'),left=otElement('div'),right=otElement('div','request-row-right');
+   left.append(otElement('strong','',r.name+' · '+r.date),otElement('small','',r.createdAt?'신청 '+dateLabel(r.createdAt,false):'신청 처리 중'));
+   right.append(otElement('span','request-badge '+(Object.hasOwn(requestLabels,r.status)?r.status:''),requestLabels[r.status]||'상태 확인'));
+   if(r.status==='pending'){
+    if(manager)for(const [status,label,cls] of [['approved','승인','request-approve'],['rejected','반려','request-reject']])right.append(requestAction(r,status,label,cls));
+    if(r.uid===user.uid&&canCommunicate)right.append(requestAction(r,'cancelled','신청 취소','request-cancel'))
+   }
+   row.append(left,right);host.append(row);
+  }
+ }
+}
+function requestAction(r,status,label,cls){const b=otElement('button',cls,label);b.type='button';b.disabled=requestBusy.has(r.id);b.onclick=()=>changeRequestStatus(r,status);return b}
+async function changeRequestStatus(r,status){
+ if(!user||r.status!=='pending'||requestBusy.has(r.id))return;
+ const allowed=status==='cancelled'?canCommunicate&&r.uid===user.uid:['approved','rejected'].includes(status)&&canReviewRequests();if(!allowed)return;
+ if(!confirm(r.name+' 원장님의 '+r.date+' 신청을 '+requestLabels[status]+'할까요?'+(status==='approved'?' 근무스케줄은 자동 변경되지 않습니다.':'')))return;
+ const session=requestSession,uid=user.uid,live=()=>session===requestSession&&user?.uid===uid;
+ requestBusy.add(r.id);renderRequests();
+ try{await updateDoc(doc(db,'hospitals',hospital,'scheduleRequests',r.id),{status,updatedBy:uid,updatedAt:serverTimestamp()});if(live())$(r.kind+'RequestStatus').textContent=requestLabels[status]+' 완료'+(status==='approved'?' · 근무스케줄은 별도로 수정해 주세요.':'')}
+ catch(ex){if(live())$(r.kind+'RequestStatus').textContent='처리 실패: '+ex.message}
+ finally{if(live()){requestBusy.delete(r.id);renderRequests()}}
+}
+for(const kind of requestKinds){
+ $(kind+'RequestFilter').onchange=renderRequests;
+ $(kind+'RequestForm').onsubmit=async e=>{
+  e.preventDefault();if(!user||requestBusy.has(kind))return;
+  const date=$(kind+'RequestDate').value,msg=requestCanSubmit(kind,date),status=$(kind+'RequestStatus');if(msg){status.textContent=msg;return}
+  const session=requestSession,uid=user.uid,name=user.name,live=()=>session===requestSession&&user?.uid===uid;requestBusy.add(kind);renderRequests();
+  try{await addDoc(collection(db,'hospitals',hospital,'scheduleRequests'),{uid,name,kind,date,status:'pending',createdAt:serverTimestamp(),updatedAt:serverTimestamp(),updatedBy:uid});if(live()){$(kind+'RequestDate').value='';status.textContent='신청 완료 · 승인 대기 중입니다.'}}
+  catch(ex){if(live())status.textContent='신청 실패: '+ex.message}
+  finally{if(live()){requestBusy.delete(kind);renderRequests()}}
+ }
+}
+
+function stopData(){stopRequests();otResetView();stopLeaveContracts();stopNotices();stopCommunication();canCommunicate=false;for(const stop of [unsub,scheduleUnsub,membersUnsub])if(stop)stop();unsub=scheduleUnsub=membersUnsub=null;records=[];staff=[];allMembers=[];activeMembers=[];scheduleDocs={};user=null;isAdmin=false;canManageOT=false;editing=null;$('app').classList.add('hidden');$('membersTab').classList.add('hidden');$('adminPanel').classList.add('hidden');$('entries').replaceChildren();$('ranking').replaceChildren();$('scheduleCalendar').replaceChildren();$('scheduleEditor').replaceChildren();$('leaveSummary').replaceChildren();$('memberList').replaceChildren();}
 function memberTypeOf(m){return m.memberType==='staff'||(m.memberType!=='doctor'&&m.role==='staff')?'staff':'doctor'}
 function showBlocked(message,allowRedeem=false){stopData();$('status').textContent=message;$('redeem').classList.toggle('hidden',!allowRedeem)}
 function startData(u,m){
  stopData();user={uid:u.uid,name:m.name||u.email};isAdmin=m.role==='admin';canManageOT=isAdmin||u.uid===otManagerUid;canCommunicate=memberTypeOf(m)==='doctor';
- $('redeem').classList.add('hidden');$('status').textContent=user.name+'님, 환영합니다.';$('app').classList.remove('hidden');$('adminPanel').classList.toggle('hidden',!isAdmin);$('membersTab').classList.toggle('hidden',!isAdmin);$('communicationTab').classList.toggle('hidden',!canCommunicate);switchTab('schedule');renderOTTarget(u.uid);startCommunication();startNotices();startLeaveContracts();
+ $('redeem').classList.add('hidden');$('status').textContent=user.name+'님, 환영합니다.';$('app').classList.remove('hidden');$('adminPanel').classList.toggle('hidden',!isAdmin);$('membersTab').classList.toggle('hidden',!isAdmin);$('communicationTab').classList.toggle('hidden',!canCommunicate);switchTab('schedule');renderOTTarget(u.uid);startCommunication();startNotices();startLeaveContracts();refreshRequests();
  const epoch=authEpoch;const live=()=>epoch===authEpoch&&user?.uid===u.uid;
  unsub=onSnapshot(query(collection(db,'hospitals',hospital,'overtime')),snap=>{if(!live())return;records=snap.docs.map(d=>({id:d.id,...d.data()}));otReady=true;otReadError='';render()},ex=>{if(live()){otReadError=ex.message;otReady=false;records=[];render();error(ex)}});
  membersUnsub=onSnapshot(collection(db,'hospitals',hospital,'members'),snap=>{if(!live())return;leaveMembersReady=true;allMembers=snap.docs.map(d=>({uid:d.id,...d.data(),name:d.data().name||'이름 없음'})).sort((a,b)=>a.name.localeCompare(b.name,'ko'));activeMembers=allMembers.filter(d=>d.active===true);staff=activeMembers.filter(d=>memberTypeOf(d)==='doctor');renderOTTarget(editing?records.find(r=>r.id===editing)?.uid:user?.uid);renderSchedule();render();renderMembers();renderCommSettings();renderPrivateRecipient()},ex=>{if(live())$('scheduleMessage').textContent='회원 명단 조회 실패: '+ex.message});
@@ -97,7 +173,7 @@ const palette=['#24688e','#16877d','#9d641e','#8659a5','#527a36','#a34770','#647
 function colorFor(uid){const idx=staff.findIndex(s=>s.uid===uid);return palette[(idx<0?0:idx)%palette.length]}
 function switchTab(tab){if((tab==='members'&&!isAdmin)||(tab==='communication'&&!canCommunicate))tab='schedule';currentTab=tab;for(const [name,view,button] of [['ot','otView','otTab'],['schedule','scheduleView','scheduleTab'],['communication','communicationView','communicationTab'],['notices','noticesView','noticesTab'],['members','membersView','membersTab']]){$(view).classList.toggle('hidden',tab!==name);$(button).classList.toggle('active',tab===name)}if(tab==='schedule')renderSchedule();if(tab==='ot')render();if(tab==='members')renderMembers();if(tab==='notices')renderNotices()}
 function scheduleFor(date){return scheduleDocs[date]||{statuses:{},dutyUid:null}}
-function renderSchedule(){if(!$('scheduleCalendar'))return;renderLeaveSummary();const month=$('scheduleMonth').value;if(!/^\d{4}-\d{2}$/.test(month))return;const [y,m]=month.split('-').map(Number);const first=new Date(y,m-1,1).getDay(),last=new Date(y,m,0).getDate();const cal=$('scheduleCalendar');cal.replaceChildren();const legend=$('scheduleLegend');legend.replaceChildren();for(const d of staff){const item=otElement('span');const dot=otElement('span','ot-dot');dot.style.background=colorFor(d.uid);item.append(dot,document.createTextNode(d.name));legend.append(item)}for(const label of ['일','월','화','수','목','금','토']){const el=document.createElement('div');el.className='weekday';el.textContent=label;cal.append(el)}for(let i=0;i<first;i++){const el=document.createElement('div');el.className='day empty';cal.append(el)}for(let d=1;d<=last;d++){const date=month+'-'+String(d).padStart(2,'0'),info=scheduleFor(date);const el=document.createElement('button');el.type='button';el.className='day'+(date===selectedDay?' selected':'')+((first+d-1)%7===0?' sun':(first+d-1)%7===6?' sat':'');el.setAttribute('aria-label',date+' 스케줄 보기');const number=document.createElement('span');number.className='day-number';number.textContent=String(d);el.append(number);for(const doctor of staff){if(info.statuses?.[doctor.uid]!=='work')continue;const pill=document.createElement('span');pill.className='doctor-pill';pill.style.setProperty('--pill-color',colorFor(doctor.uid));pill.style.setProperty('--pill-tint',colorFor(doctor.uid)+'19');pill.textContent=doctor.name+(info.dutyUid===doctor.uid?' ★':'');pill.title=pill.textContent;el.append(pill)}el.onclick=()=>{selectedDay=date;renderSchedule()};cal.append(el)}const remainder=(first+last)%7;for(let i=remainder;i&&i<7;i++)cal.append(otElement('div','day empty'));renderDayEditor()}
+function renderSchedule(){if(!$('scheduleCalendar'))return;renderLeaveSummary();renderRequests();const month=$('scheduleMonth').value;if(!/^\d{4}-\d{2}$/.test(month))return;const [y,m]=month.split('-').map(Number);const first=new Date(y,m-1,1).getDay(),last=new Date(y,m,0).getDate();const cal=$('scheduleCalendar');cal.replaceChildren();const legend=$('scheduleLegend');legend.replaceChildren();for(const d of staff){const item=otElement('span');const dot=otElement('span','ot-dot');dot.style.background=colorFor(d.uid);item.append(dot,document.createTextNode(d.name));legend.append(item)}for(const label of ['일','월','화','수','목','금','토']){const el=document.createElement('div');el.className='weekday';el.textContent=label;cal.append(el)}for(let i=0;i<first;i++){const el=document.createElement('div');el.className='day empty';cal.append(el)}for(let d=1;d<=last;d++){const date=month+'-'+String(d).padStart(2,'0'),info=scheduleFor(date);const el=document.createElement('button');el.type='button';el.className='day'+(date===selectedDay?' selected':'')+((first+d-1)%7===0?' sun':(first+d-1)%7===6?' sat':'');el.setAttribute('aria-label',date+' 스케줄 보기');const number=document.createElement('span');number.className='day-number';number.textContent=String(d);el.append(number);for(const doctor of staff){if(info.statuses?.[doctor.uid]!=='work')continue;const pill=document.createElement('span');pill.className='doctor-pill';pill.style.setProperty('--pill-color',colorFor(doctor.uid));pill.style.setProperty('--pill-tint',colorFor(doctor.uid)+'19');pill.textContent=doctor.name+(info.dutyUid===doctor.uid?' ★':'');pill.title=pill.textContent;el.append(pill)}el.onclick=()=>{selectedDay=date;renderSchedule()};cal.append(el)}const remainder=(first+last)%7;for(let i=remainder;i&&i<7;i++)cal.append(otElement('div','day empty'));renderDayEditor()}
 function renderDayEditor(){const editor=$('scheduleEditor');editor.replaceChildren();$('scheduleDayTitle').textContent=selectedDay+' 근무 현황';if(!staff.length){editor.textContent='표시할 활성 원장이 없습니다. 관리자 회원관리에서 유형을 확인하세요.';return}const editingDate=selectedDay;const info=scheduleFor(editingDate);const grid=document.createElement('div');grid.className='schedule-grid';const statusSelects={};for(const doctor of staff){const line=document.createElement('div');line.className='doctor-line';const label=document.createElement('label');const dot=document.createElement('span');dot.className='doctor-dot';dot.style.background=colorFor(doctor.uid);label.append(dot,document.createTextNode(doctor.name));line.append(label);if(isAdmin){const select=document.createElement('select');for(const [value,text] of [['','미지정'],['work','근무'],['off','휴무'],['leave','연차']]){const option=document.createElement('option');option.value=value;option.textContent=text;select.append(option)}select.value=info.statuses?.[doctor.uid]||'';statusSelects[doctor.uid]=select;line.append(select)}else{const value=document.createElement('span');value.textContent=({'work':'근무','off':'휴무','leave':'연차'})[info.statuses?.[doctor.uid]]||'미지정';if(info.dutyUid===doctor.uid)value.textContent+=' ★ 당직';line.append(value)}grid.append(line)}editor.append(grid);if(!isAdmin)return;const dutyLabel=document.createElement('p');dutyLabel.textContent='★ 당직 원장 (하루 1명)';editor.append(dutyLabel);const dutySelect=document.createElement('select');dutySelect.className='duty-select';const none=document.createElement('option');none.value='';none.textContent='당직 미지정';dutySelect.append(none);for(const doctor of staff){const option=document.createElement('option');option.value=doctor.uid;option.textContent=doctor.name;dutySelect.append(option)}dutySelect.value=staff.some(d=>d.uid===info.dutyUid)?info.dutyUid:'';editor.append(dutySelect);const controls=document.createElement('div');controls.className='schedule-controls';controls.style.marginTop='14px';const save=document.createElement('button');save.textContent='이 날짜 저장';const clear=document.createElement('button');clear.textContent='이 날짜 초기화';clear.className='secondary';controls.append(save,clear);editor.append(controls);save.onclick=async()=>{const visible=Object.keys(statusSelects);const changes=Object.fromEntries(visible.map(uid=>[uid,statusSelects[uid].value]));const statuses=changes;const dutyUid=dutySelect.value||null;if(dutyUid&&statuses[dutyUid]!=='work'){$('scheduleMessage').textContent='당직 원장님은 근무 상태여야 합니다.';return}save.disabled=true;$('scheduleMessage').textContent='저장 중…';try{await saveVisibleSchedule(editingDate,changes,dutyUid);$('scheduleMessage').textContent='저장 완료'}catch(ex){$('scheduleMessage').textContent='저장 실패: '+ex.message}finally{save.disabled=false}};clear.onclick=async()=>{if(!confirm(editingDate+' 표시된 원장들의 근무표를 초기화할까요? 숨겨진 회원의 기존 일정은 유지됩니다.'))return;clear.disabled=true;try{await saveVisibleSchedule(editingDate,Object.fromEntries(Object.keys(statusSelects).map(uid=>[uid,''])),null);$('scheduleMessage').textContent='초기화 완료'}catch(ex){$('scheduleMessage').textContent='초기화 실패: '+ex.message}finally{clear.disabled=false}}}
 
 // v11: contract anniversary calculation, using saved leave status (1 date = 1 day).
@@ -183,9 +259,9 @@ function startCommunication(){
   if(!live()||snap.metadata.fromCache||snap.metadata.hasPendingWrites)return;
   const wasLeader=isLeader();const wasLoaded=leaderLoaded;
   leaderLoaded=true;leaderConfig=snap.exists()?snap.data():null;
-  renderCommSettings();renderPrivateRecipient();renderAnonymous();refreshNoticePermission();renderNotices();
+  renderCommSettings();renderPrivateRecipient();renderAnonymous();refreshNoticePermission();renderNotices();refreshRequests();
   if(canCommunicate&&(!wasLoaded||wasLeader!==isLeader()||!privateUnsub))subscribePrivate();
- },ex=>{if(!live())return;leaderLoaded=false;leaderConfig=null;renderCommSettings();renderPrivateRecipient();renderAnonymous();refreshNoticePermission();renderNotices();subscribePrivate();$('privateStatus').textContent='권한 설정 조회 실패: '+ex.message});
+ },ex=>{if(!live())return;leaderLoaded=false;leaderConfig=null;renderCommSettings();renderPrivateRecipient();renderAnonymous();refreshNoticePermission();renderNotices();refreshRequests();subscribePrivate();$('privateStatus').textContent='권한 설정 조회 실패: '+ex.message});
  if(canCommunicate)anonymousUnsub=onSnapshot(commCollection('anonymousSuggestions'),snap=>{
   if(!live())return;anonymousRows=snap.docs.map(d=>({id:d.id,...d.data()}));renderAnonymous();
  },ex=>{if(!live())return;anonymousRows=[];renderAnonymous();$('anonymousStatus').textContent='건의함 조회 실패: '+ex.message});
@@ -376,8 +452,8 @@ function startLeaveContracts(){
   if(!live()||snap.metadata.fromCache)return;
   leaveContractError='';leaveContractReady=true;leaveContracts=Object.fromEntries(snap.docs.map(d=>[d.id,d.data().startMonthDay]));
   if(isAdmin&&!leaveImportBusy)$('leaveContractStatus').textContent=Object.keys(leaveContracts).length+'명 설정 완료';
-  renderLeaveSummary();
- },ex=>{if(!live())return;leaveContractError=ex.message;leaveContractReady=false;leaveContracts={};renderLeaveSummary();if(isAdmin)$('leaveContractStatus').textContent='설정 조회 실패: '+ex.message});
+  renderLeaveSummary();renderRequests();
+ },ex=>{if(!live())return;leaveContractError=ex.message;leaveContractReady=false;leaveContracts={};renderLeaveSummary();renderRequests();if(isAdmin)$('leaveContractStatus').textContent='설정 조회 실패: '+ex.message});
 }
 $('leaveContractImport').onsubmit=async e=>{
  e.preventDefault();if(!isAdmin||!user||leaveImportBusy)return;
