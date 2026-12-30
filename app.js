@@ -5,6 +5,7 @@ const config={apiKey:'AIzaSyA_JUXsn8_hERRKyRfMV84SExDZgeG4vKw',authDomain:'docto
 const firebase=initializeApp(config),auth=getAuth(firebase),db=getFirestore(firebase);const $=id=>document.getElementById(id);let user=null,records=[],unsub=null,editing=null;let scheduleUnsub=null,membersUnsub=null,staff=[],scheduleDocs={},isAdmin=false,canManageOT=false,selectedDay="";let allMembers=[], activeMembers=[], selfUnsub=null, authEpoch=0;const otManagerUid='M9ZpMvjcSXPhKhqQ8RA2Xhp9dOO2';const hospital='main';
 let canCommunicate=false,leaderConfig=null,leaderLoaded=false,leaderUnsub=null,privateUnsub=null,anonymousUnsub=null,privateRows=[],anonymousRows=[],commEpoch=0,privateEpoch=0,currentTab='schedule';
 let privateReady=false,privateMigrating=false;
+let leaveContracts={},leaveContractUnsub=null,leaveContractReady=false,leaveScheduleReady=false,leaveMembersReady=false,leaveImportBusy=false,leaveContractError="";
 let noticeEpoch=0,noticeUnsub=null,noticeRows=[],noticeEditing=null,noticeReady=false,noticeSaving=false;
 const localDate=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`};$('date').value=localDate();$('month').value=localDate().slice(0,7);$('scheduleMonth').value=localDate().slice(0,7);selectedDay=localDate();
 const fmt=n=>`${Math.floor(n/60)}시간 ${n%60}분`;const error=e=>{$('error').textContent=e?.message||String(e||'')};const escapeHTML=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -20,16 +21,16 @@ $('copyInvite').onclick=()=>navigator.clipboard.writeText($('inviteCode').textCo
 async function redeem(code,u,name){code=code.trim().toUpperCase();if(!/^[A-F0-9]{32}$/.test(code))throw Error('초대 코드 형식이 올바르지 않습니다.');const invitation=doc(db,'hospitals',hospital,'invites',code);const membership=doc(db,'hospitals',hospital,'members',u.uid);const existing=await getDoc(membership);if(existing.exists())throw Error('이미 등록된 계정입니다. 승인 해제된 경우 관리자에게 재승인을 요청하세요.');const inv=await getDoc(invitation);if(!inv.exists()||inv.data().usedBy!==null||inv.data().name!==name.trim())throw Error('초대 코드 또는 회원 이름을 확인해 주세요.');const memberType=inv.data().memberType==='staff'?'staff':'doctor';const batch=writeBatch(db);batch.update(invitation,{usedBy:u.uid});batch.set(membership,{name:name.trim(),role:'doctor',memberType,active:true,inviteCode:code});await batch.commit();await loadUser(u)}
 $('joinForm').onsubmit=async e=>{e.preventDefault();error('');const button=$('joinButton');button.disabled=true;try{const u=await createUserWithEmailAndPassword(auth,$('joinEmail').value.trim(),$('joinPassword').value);await redeem($('joinCode').value,u.user,$('joinName').value)}catch(ex){error(ex)}finally{button.disabled=false}};
 $('redeemForm').onsubmit=async e=>{e.preventDefault();error('');try{await redeem($('redeemCode').value,auth.currentUser,$('redeemName').value)}catch(ex){error(ex)}};
-function stopData(){stopNotices();stopCommunication();canCommunicate=false;for(const stop of [unsub,scheduleUnsub,membersUnsub])if(stop)stop();unsub=scheduleUnsub=membersUnsub=null;records=[];staff=[];allMembers=[];activeMembers=[];scheduleDocs={};user=null;isAdmin=false;canManageOT=false;editing=null;$('app').classList.add('hidden');$('membersTab').classList.add('hidden');$('adminPanel').classList.add('hidden');$('entries').replaceChildren();$('ranking').replaceChildren();$('scheduleCalendar').replaceChildren();$('scheduleEditor').replaceChildren();$('leaveSummary').replaceChildren();$('memberList').replaceChildren();}
+function stopData(){stopLeaveContracts();stopNotices();stopCommunication();canCommunicate=false;for(const stop of [unsub,scheduleUnsub,membersUnsub])if(stop)stop();unsub=scheduleUnsub=membersUnsub=null;records=[];staff=[];allMembers=[];activeMembers=[];scheduleDocs={};user=null;isAdmin=false;canManageOT=false;editing=null;$('app').classList.add('hidden');$('membersTab').classList.add('hidden');$('adminPanel').classList.add('hidden');$('entries').replaceChildren();$('ranking').replaceChildren();$('scheduleCalendar').replaceChildren();$('scheduleEditor').replaceChildren();$('leaveSummary').replaceChildren();$('memberList').replaceChildren();}
 function memberTypeOf(m){return m.memberType==='staff'||(m.memberType!=='doctor'&&m.role==='staff')?'staff':'doctor'}
 function showBlocked(message,allowRedeem=false){stopData();$('status').textContent=message;$('redeem').classList.toggle('hidden',!allowRedeem)}
 function startData(u,m){
  stopData();user={uid:u.uid,name:m.name||u.email};isAdmin=m.role==='admin';canManageOT=isAdmin||u.uid===otManagerUid;canCommunicate=memberTypeOf(m)==='doctor';
- $('redeem').classList.add('hidden');$('status').textContent=user.name+'님, 환영합니다.';$('app').classList.remove('hidden');$('adminPanel').classList.toggle('hidden',!isAdmin);$('membersTab').classList.toggle('hidden',!isAdmin);$('communicationTab').classList.toggle('hidden',!canCommunicate);switchTab('schedule');renderOTTarget(u.uid);startCommunication();startNotices();
+ $('redeem').classList.add('hidden');$('status').textContent=user.name+'님, 환영합니다.';$('app').classList.remove('hidden');$('adminPanel').classList.toggle('hidden',!isAdmin);$('membersTab').classList.toggle('hidden',!isAdmin);$('communicationTab').classList.toggle('hidden',!canCommunicate);switchTab('schedule');renderOTTarget(u.uid);startCommunication();startNotices();startLeaveContracts();
  const epoch=authEpoch;const live=()=>epoch===authEpoch&&user?.uid===u.uid;
  unsub=onSnapshot(query(collection(db,'hospitals',hospital,'overtime')),snap=>{if(!live())return;records=snap.docs.map(d=>({id:d.id,...d.data()}));render()},ex=>{if(live())error(ex)});
- membersUnsub=onSnapshot(collection(db,'hospitals',hospital,'members'),snap=>{if(!live())return;allMembers=snap.docs.map(d=>({uid:d.id,...d.data(),name:d.data().name||'이름 없음'})).sort((a,b)=>a.name.localeCompare(b.name,'ko'));activeMembers=allMembers.filter(d=>d.active===true);staff=activeMembers.filter(d=>memberTypeOf(d)==='doctor');renderOTTarget(editing?records.find(r=>r.id===editing)?.uid:user?.uid);renderSchedule();renderMembers();renderCommSettings();renderPrivateRecipient()},ex=>{if(live())$('scheduleMessage').textContent='회원 명단 조회 실패: '+ex.message});
- scheduleUnsub=onSnapshot(collection(db,'hospitals',hospital,'schedules'),snap=>{if(!live())return;scheduleDocs=Object.fromEntries(snap.docs.map(d=>[d.id,d.data()]));renderSchedule()},ex=>{if(live())$('scheduleMessage').textContent='스케줄 조회 권한 확인 필요: '+ex.message});
+ membersUnsub=onSnapshot(collection(db,'hospitals',hospital,'members'),snap=>{if(!live())return;leaveMembersReady=true;allMembers=snap.docs.map(d=>({uid:d.id,...d.data(),name:d.data().name||'이름 없음'})).sort((a,b)=>a.name.localeCompare(b.name,'ko'));activeMembers=allMembers.filter(d=>d.active===true);staff=activeMembers.filter(d=>memberTypeOf(d)==='doctor');renderOTTarget(editing?records.find(r=>r.id===editing)?.uid:user?.uid);renderSchedule();renderMembers();renderCommSettings();renderPrivateRecipient()},ex=>{if(live())$('scheduleMessage').textContent='회원 명단 조회 실패: '+ex.message});
+ scheduleUnsub=onSnapshot(collection(db,'hospitals',hospital,'schedules'),snap=>{if(!live())return;leaveScheduleReady=true;scheduleDocs=Object.fromEntries(snap.docs.map(d=>[d.id,d.data()]));renderSchedule()},ex=>{if(live())$('scheduleMessage').textContent='스케줄 조회 권한 확인 필요: '+ex.message});
 }
 async function loadUser(u){
  if(selfUnsub)selfUnsub();stopData();const epoch=++authEpoch;$('status').textContent='회원 권한 확인 중…';$('redeem').classList.add('hidden');
@@ -66,8 +67,54 @@ function scheduleFor(date){return scheduleDocs[date]||{statuses:{},dutyUid:null}
 function renderSchedule(){if(!$('scheduleCalendar'))return;renderLeaveSummary();const month=$('scheduleMonth').value;if(!/^\d{4}-\d{2}$/.test(month))return;const [y,m]=month.split('-').map(Number);const first=new Date(y,m-1,1).getDay(),last=new Date(y,m,0).getDate();const cal=$('scheduleCalendar');cal.replaceChildren();for(const label of ['일','월','화','수','목','금','토']){const el=document.createElement('div');el.className='weekday';el.textContent=label;cal.append(el)}for(let i=0;i<first;i++){const el=document.createElement('div');el.className='day empty';cal.append(el)}for(let d=1;d<=last;d++){const date=month+'-'+String(d).padStart(2,'0'),info=scheduleFor(date);const el=document.createElement('button');el.type='button';el.className='day'+(date===selectedDay?' selected':'');el.setAttribute('aria-label',date+' 스케줄 보기');const number=document.createElement('span');number.className='day-number';number.textContent=String(d);el.append(number);for(const doctor of staff){if(info.statuses?.[doctor.uid]!=='work')continue;const pill=document.createElement('span');pill.className='doctor-pill';pill.style.background=colorFor(doctor.uid);pill.textContent=doctor.name+(info.dutyUid===doctor.uid?' ★':'');pill.title=pill.textContent;el.append(pill)}el.onclick=()=>{selectedDay=date;renderSchedule()};cal.append(el)}renderDayEditor()}
 function renderDayEditor(){const editor=$('scheduleEditor');editor.replaceChildren();$('scheduleDayTitle').textContent=selectedDay+' 근무 현황';if(!staff.length){editor.textContent='표시할 활성 원장이 없습니다. 관리자 회원관리에서 유형을 확인하세요.';return}const editingDate=selectedDay;const info=scheduleFor(editingDate);const grid=document.createElement('div');grid.className='schedule-grid';const statusSelects={};for(const doctor of staff){const line=document.createElement('div');line.className='doctor-line';const label=document.createElement('label');const dot=document.createElement('span');dot.className='doctor-dot';dot.style.background=colorFor(doctor.uid);label.append(dot,document.createTextNode(doctor.name));line.append(label);if(isAdmin){const select=document.createElement('select');for(const [value,text] of [['','미지정'],['work','근무'],['off','휴무'],['leave','연차']]){const option=document.createElement('option');option.value=value;option.textContent=text;select.append(option)}select.value=info.statuses?.[doctor.uid]||'';statusSelects[doctor.uid]=select;line.append(select)}else{const value=document.createElement('span');value.textContent=({'work':'근무','off':'휴무','leave':'연차'})[info.statuses?.[doctor.uid]]||'미지정';if(info.dutyUid===doctor.uid)value.textContent+=' ★ 당직';line.append(value)}grid.append(line)}editor.append(grid);if(!isAdmin)return;const dutyLabel=document.createElement('p');dutyLabel.textContent='★ 당직 원장 (하루 1명)';editor.append(dutyLabel);const dutySelect=document.createElement('select');dutySelect.className='duty-select';const none=document.createElement('option');none.value='';none.textContent='당직 미지정';dutySelect.append(none);for(const doctor of staff){const option=document.createElement('option');option.value=doctor.uid;option.textContent=doctor.name;dutySelect.append(option)}dutySelect.value=staff.some(d=>d.uid===info.dutyUid)?info.dutyUid:'';editor.append(dutySelect);const controls=document.createElement('div');controls.className='schedule-controls';controls.style.marginTop='14px';const save=document.createElement('button');save.textContent='이 날짜 저장';const clear=document.createElement('button');clear.textContent='이 날짜 초기화';clear.className='secondary';controls.append(save,clear);editor.append(controls);save.onclick=async()=>{const visible=Object.keys(statusSelects);const changes=Object.fromEntries(visible.map(uid=>[uid,statusSelects[uid].value]));const statuses=changes;const dutyUid=dutySelect.value||null;if(dutyUid&&statuses[dutyUid]!=='work'){$('scheduleMessage').textContent='당직 원장님은 근무 상태여야 합니다.';return}save.disabled=true;$('scheduleMessage').textContent='저장 중…';try{await saveVisibleSchedule(editingDate,changes,dutyUid);$('scheduleMessage').textContent='저장 완료'}catch(ex){$('scheduleMessage').textContent='저장 실패: '+ex.message}finally{save.disabled=false}};clear.onclick=async()=>{if(!confirm(editingDate+' 표시된 원장들의 근무표를 초기화할까요? 숨겨진 회원의 기존 일정은 유지됩니다.'))return;clear.disabled=true;try{await saveVisibleSchedule(editingDate,Object.fromEntries(Object.keys(statusSelects).map(uid=>[uid,''])),null);$('scheduleMessage').textContent='초기화 완료'}catch(ex){$('scheduleMessage').textContent='초기화 실패: '+ex.message}finally{clear.disabled=false}}}
 
-// v4: Annual leave count from saved daily schedule documents. No duplicate counter stored.
-function renderLeaveSummary(){const host=$('leaveSummary');if(!host)return;host.replaceChildren();const year=$('scheduleMonth').value.slice(0,4);const heading=document.createElement('p');heading.className='muted';heading.textContent=`${year}년 · 연차로 지정된 날짜 수 (1일 = 1회)`;host.append(heading);if(!staff.length){const p=document.createElement('p');p.textContent='의사 명단을 불러오는 중입니다.';host.append(p);return}const table=document.createElement('table');table.className='leave-table';const head=document.createElement('tr');for(const name of ['원장','해당 월','연간 누계']){const th=document.createElement('th');th.textContent=name;head.append(th)}table.append(head);const month=$('scheduleMonth').value;for(const d of staff){let annual=0,monthly=0;for(const [date,info] of Object.entries(scheduleDocs)){if(!date.startsWith(year)||info.statuses?.[d.uid]!=='leave')continue;annual++;if(date.startsWith(month))monthly++}const tr=document.createElement('tr');const tdName=document.createElement('td');const dot=document.createElement('span');dot.className='doctor-dot';dot.style.background=colorFor(d.uid);tdName.append(dot,document.createTextNode(d.name));const tdMonth=document.createElement('td');tdMonth.textContent=monthly+'일';const tdYear=document.createElement('td');tdYear.textContent=annual+'일';tr.append(tdName,tdMonth,tdYear);table.append(tr)}host.append(table)}
+// v11: contract anniversary calculation, using saved leave status (1 date = 1 day).
+function dateISO(year,month,day){return String(year).padStart(4,'0')+'-'+String(month).padStart(2,'0')+'-'+String(day).padStart(2,'0')}
+function validMonthDay(value){
+ if(typeof value!=='string'||!/^\d{2}-\d{2}$/.test(value))return false;
+ const [m,d]=value.split('-').map(Number);return m>=1&&m<=12&&d>=1&&d<=new Date(2025,m,0).getDate();
+}
+function koreaToday(){
+ const parts=new Intl.DateTimeFormat('en',{timeZone:'Asia/Seoul',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+ const v=Object.fromEntries(parts.map(p=>[p.type,p.value]));return v.year+'-'+v.month+'-'+v.day;
+}
+function referenceForMonth(month,today=koreaToday()){
+ if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))return null;
+ if(month===today.slice(0,7))return today;
+ const [y,m]=month.split('-').map(Number);return month+'-'+String(new Date(y,m,0).getDate()).padStart(2,'0');
+}
+function contractBounds(startMonthDay,reference){
+ if(!validMonthDay(startMonthDay)||!reference)return null;
+ const year=Number(reference.slice(0,4)),anniversary=year+'-'+startMonthDay;
+ const startYear=reference>=anniversary?year:year-1;
+ return {start:startYear+'-'+startMonthDay,end:(startYear+1)+'-'+startMonthDay};
+}
+function calculateLeaveStats(uid,startMonthDay,month,docs,today=koreaToday()){
+ const bounds=contractBounds(startMonthDay,referenceForMonth(month,today));if(!bounds)return null;
+ const dates=Object.entries(docs).filter(([date,info])=>/^\d{4}-\d{2}-\d{2}$/.test(date)&&info.statuses?.[uid]==='leave').map(([date])=>date).sort();
+ const contractDates=dates.filter(date=>date>=bounds.start&&date<bounds.end);
+ return {monthly:dates.filter(date=>date.startsWith(month+'-')).length,contractCount:contractDates.length,dates:contractDates};
+}
+function renderLeaveSummary(){
+ const host=$('leaveSummary');if(!host)return;host.replaceChildren();const month=$('scheduleMonth').value;
+ if(!referenceForMonth(month))return;
+ const heading=document.createElement('p');heading.className='leave-note';heading.textContent=month.slice(0,4)+'년 '+Number(month.slice(5))+'월 · 계약기간 집계는 해당 월 말 기준(이번 달은 오늘 기준). 연차로 등록된 예정일 포함.';host.append(heading);
+ const message=text=>{const p=document.createElement('p');p.className='muted';p.textContent=text;host.append(p)};
+ if(leaveContractError){message('연차 설정을 불러오지 못했습니다. 관리자에게 문의해 주세요.');return}
+ if(!leaveContractReady||!leaveMembersReady||!leaveScheduleReady){message('연차 현황을 불러오는 중입니다.');return}
+ const doctors=staff.filter(d=>validMonthDay(leaveContracts[d.uid]));
+ if(!doctors.length){message('연차 집계 대상이 아직 설정되지 않았습니다. 관리자에게 문의해 주세요.');return}
+ const table=document.createElement('table');table.className='leave-table';const head=document.createElement('tr');
+ for(const name of ['원장','해당 월','계약기간 내 사용','연차 사용일']){const th=document.createElement('th');th.textContent=name;head.append(th)}table.append(head);
+ for(const d of doctors){
+  const stats=calculateLeaveStats(d.uid,leaveContracts[d.uid],month,scheduleDocs);if(!stats)continue;
+  const tr=document.createElement('tr'),tdName=document.createElement('td');tdName.className='leave-name';
+  const dot=document.createElement('span');dot.className='doctor-dot';dot.style.background=colorFor(d.uid);tdName.append(dot,document.createTextNode(d.name));
+  const tdMonth=document.createElement('td'),tdContract=document.createElement('td'),tdDates=document.createElement('td');tdMonth.className=tdContract.className='leave-count';tdMonth.textContent=stats.monthly+'일';tdContract.textContent=stats.contractCount+'일';tdDates.className='leave-dates';
+  tdDates.textContent=stats.dates.length?stats.dates.map(v=>v.replaceAll('-','.')).join(' · '):'—';
+  tr.append(tdName,tdMonth,tdContract,tdDates);table.append(tr);
+ }
+ host.append(table);
+}
 
 // Preserve hidden members' stored historical values when saving or resetting visible roster.
 export function mergeVisibleSchedule(old,changes,selectedDuty){
@@ -283,4 +330,43 @@ $('privateMigrate').onclick=async()=>{
   }
   if(epoch===commEpoch)$('privateStatus').textContent=failed?'익명 전환 '+converted+'건 완료, '+failed+'건 실패. 다시 시도해 주세요.':'기존 전달 익명 전환 완료 ('+converted+'건 신규, 나머지는 이미 전환됨 또는 삭제됨).';
  }finally{if(epoch===commEpoch){privateMigrating=false;$('privateMigrate').disabled=false}}
+};
+
+// Contract settings live in Firestore, not the public GitHub source.
+function stopLeaveContracts(){
+ if(leaveContractUnsub)leaveContractUnsub();leaveContractUnsub=null;leaveContracts={};leaveContractReady=false;leaveScheduleReady=false;leaveMembersReady=false;leaveImportBusy=false;leaveContractError='';
+ $('leaveContractFile').value='';$('leaveContractSave').disabled=false;$('leaveContractStatus').textContent='';
+}
+function startLeaveContracts(){
+ const epoch=authEpoch,uid=user.uid,live=()=>epoch===authEpoch&&user?.uid===uid;
+ leaveContractUnsub=onSnapshot(collection(db,'hospitals',hospital,'leaveContracts'),{includeMetadataChanges:true},snap=>{
+  if(!live()||snap.metadata.fromCache)return;
+  leaveContractError='';leaveContractReady=true;leaveContracts=Object.fromEntries(snap.docs.map(d=>[d.id,d.data().startMonthDay]));
+  if(isAdmin&&!leaveImportBusy)$('leaveContractStatus').textContent=Object.keys(leaveContracts).length+'명 설정 완료';
+  renderLeaveSummary();
+ },ex=>{if(!live())return;leaveContractError=ex.message;leaveContractReady=false;leaveContracts={};renderLeaveSummary();if(isAdmin)$('leaveContractStatus').textContent='설정 조회 실패: '+ex.message});
+}
+$('leaveContractImport').onsubmit=async e=>{
+ e.preventDefault();if(!isAdmin||!user||leaveImportBusy)return;
+ if(!leaveContractReady||!leaveMembersReady){$('leaveContractStatus').textContent='회원과 설정 정보를 먼저 불러와 주세요.';return}
+ const file=$('leaveContractFile').files?.[0];if(!file)return;
+ const epoch=authEpoch,uid=user.uid,live=()=>epoch===authEpoch&&user?.uid===uid&&isAdmin;
+ leaveImportBusy=true;$('leaveContractSave').disabled=true;
+ try{
+  const entries=JSON.parse(await file.text());if(!Array.isArray(entries)||entries.length>60||!entries.length)throw Error('설정 파일 형식이 올바르지 않습니다.');
+  const mapped=new Map();
+  for(const item of entries){
+   if(!item||typeof item.name!=='string'||!validMonthDay(item.startMonthDay))throw Error('이름 또는 계약 시작일 형식이 올바르지 않습니다.');
+   const matches=staff.filter(d=>d.name.trim()===item.name.trim());
+   if(matches.length!==1)throw Error(item.name+': 활성 원장 계정을 정확히 한 명 찾을 수 없습니다. 회원관리를 확인해 주세요.');
+   const target=matches[0].uid;if(mapped.has(target))throw Error('중복 계정: '+item.name);
+   mapped.set(target,item.startMonthDay);
+  }
+  if(!live())return;
+  if(!confirm(mapped.size+'명의 연차 집계 설정을 적용할까요? 설정에 없는 원장은 연차표에서 제외되며 기존 근무·연차 기록은 삭제되지 않습니다.'))return;
+  const batch=writeBatch(db);for(const [id,startMonthDay] of mapped)batch.set(doc(db,'hospitals',hospital,'leaveContracts',id),{startMonthDay,updatedBy:uid,updatedAt:serverTimestamp()});
+  for(const id of Object.keys(leaveContracts))if(!mapped.has(id))batch.delete(doc(db,'hospitals',hospital,'leaveContracts',id));
+  await batch.commit();if(live()){$('leaveContractStatus').textContent=mapped.size+'명 설정 적용 완료';$('leaveContractFile').value=''}
+ }catch(ex){if(live())$('leaveContractStatus').textContent='설정 실패: '+ex.message}
+ finally{if(live()){leaveImportBusy=false;$('leaveContractSave').disabled=false}}
 };
